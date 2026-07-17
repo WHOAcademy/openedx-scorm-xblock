@@ -66,7 +66,7 @@ setup(
         # that runs Aspects.
         "xapi": ["edx-event-routing-backends"],
     },
-    entry_points={"xblock.v1": ["scorm = openedxscorm:ScormXBlock"]},
+    entry_points={"xblock.v1": ["scorm_v2 = openedxscorm:ScormXBlock"]},
     package_data=package_data("openedxscorm", ["static", "public", "locale"]),
     license="AGPLv3",
     classifiers=["License :: OSI Approved :: GNU Affero General Public License v3"],
