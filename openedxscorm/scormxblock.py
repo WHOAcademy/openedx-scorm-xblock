@@ -252,6 +252,24 @@ class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
         context["package_warnings"] = self.get_package_warning_messages()
         return self.student_view(context=context)
 
+    @staticmethod
+    def is_fullscreen_view(context):
+        """
+        Whether the block fills the whole page without its points, fullscreen
+        controls or the unit title. The LMS passes the query parameters of
+        ``/xblock/<usage_id>`` on to the block context:
+
+        - ``?mobile=true``: the mobile apps, which show the unit in their own
+          content area.
+        - ``?fullscreen=true``: the LXP VLE, which shows the unit in an iframe
+          below its own header.
+        """
+        context = context or {}
+        return any(
+            str(context.get(param, "")).lower() in ("true", "1")
+            for param in ("mobile", "fullscreen")
+        )
+
     def get_package_warning_messages(self):
         """
         Displayable warnings about the uploaded package.
@@ -324,6 +342,7 @@ class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
 
     def student_view(self, context=None):
         self._get_package_file_and_extract()
+        fullscreen_view = self.is_fullscreen_view(context)
         student_context = {
             "index_page_url": urllib.parse.unquote(self.index_page_url),
             "completion_status": self.lesson_status,
@@ -334,6 +353,7 @@ class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
             "popup_on_launch": self.popup_on_launch,
         }
         student_context.update(context or {})
+        student_context["fullscreen_view"] = fullscreen_view
         self.initialize_student_info()
         template = self.render_template("static/html/scormxblock.html", student_context)
         frag = Fragment(template)
