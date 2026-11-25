@@ -3,6 +3,7 @@ import hashlib
 import os
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 import mimetypes
@@ -21,7 +22,9 @@ from web_fragments.fragment import Fragment
 from xblock.core import XBlock
 from xblock.completable import CompletableXBlockMixin
 from xblock.exceptions import JsonHandlerError
-from xblock.fields import Scope, String, Float, Boolean, Dict, DateTime, Integer
+from xblock.fields import Scope, String, Float, Boolean, Dict, DateTime, Integer, List
+
+from openedxscorm.tracking import ScormTrackingMixin
 
 try:
     # Older Open edX releases (Redwood and earlier) install a backported version of
@@ -59,10 +62,51 @@ def _(text):
 logger = logging.getLogger(__name__)
 OS_PATH_ALT_SEP = '\\'
 
+# Stored instead of the rendered message so the value stays stable and the
+# message can still be translated at render time.
+WARNING_NO_COMPLETION_STATUS = "no_completion_status"
+
+PACKAGE_WARNING_MESSAGES = {
+    WARNING_NO_COMPLETION_STATUS: _(
+        "This SCORM package does not appear to report completion to the LMS: "
+        'it never references "cmi.core.lesson_status" (SCORM 1.2), '
+        '"cmi.completion_status" (SCORM 2004), or "cmi.progress_measure". '
+        "Learners may go through the whole content and still be marked as "
+        "not completed. Fix the package in your authoring tool so it "
+        "reports completion, then upload it again."
+    ),
+}
+
+# Media and fonts make up most packages and never contain SCORM API calls.
+SCANNED_FILE_EXTENSIONS = (
+    ".js",
+    ".mjs",
+    ".htm",
+    ".html",
+    ".xhtml",
+    ".xml",
+    ".json",
+    ".txt",
+)
+
+# The elements we scan for live in the package's driver, one of the first
+# files read, so scanning further costs more than the warning is worth.
+MAX_SCANNED_SIZE = 20 * 1024 * 1024
+
+# Matched as bare names rather than full "cmi.core.lesson_status" etc. paths,
+# since minified drivers often assemble the "cmi." prefix at runtime.
+# progress_measure is included because this xblock also treats it as a
+# completion signal on its own, through emit_completion() (see set_value).
+COMPLETION_SIGNAL_ELEMENTS = (
+    b"lesson_status",
+    b"completion_status",
+    b"progress_measure",
+)
+
 
 @XBlock.wants("settings")
 @XBlock.wants("user")
-class ScormXBlock(XBlock, CompletableXBlockMixin):
+class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
 
     display_name = String(
         display_name=_("Display Name"),
@@ -84,6 +128,10 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
     package_meta = Dict(scope=Scope.content)
     scorm_version = String(default="SCORM_12", scope=Scope.settings)
 
+    # None means "never validated" (every package uploaded before this
+    # existed); an empty list means "validated, nothing to report".
+    package_warnings = List(scope=Scope.content, default=None)
+
     # lesson_status is for SCORM 1.2 and can take the following values:
     # "passed", "completed", "failed", "incomplete", "browsed", "not attempted"
     # In SCORM_2004, status is broken down in two elements:
@@ -94,6 +142,11 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
     success_status = String(scope=Scope.user_state, default="unknown")
 
     lesson_score = Float(scope=Scope.user_state, default=0)
+
+    # Unix timestamp of the last "LMSInitialize"/"Initialize" API call, used to
+    # measure the time spent by the learner in the SCORM package.
+    session_started_at = Float(scope=Scope.user_state, default=0)
+
     weight = Float(
         default=1,
         display_name=_("Weight"),
@@ -193,6 +246,17 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
             )
         return self._is_anonymous_user
 
+    @property
+    def is_tracking_enabled(self):
+        """
+        Anonymous visitors have no learner identity, and the LMS rejects their
+        POSTs to the session handlers, so no tracking events are emitted for
+        them. ``set_value`` already returns early for anonymous users; this
+        also stops ``scorm_initialize``/``scorm_terminate`` and tells the JS not
+        to call them.
+        """
+        return not self.is_anonymous_user and super().is_tracking_enabled
+
     def initialize_student_info(self):
         if self.is_anonymous_user:
             # anonymous: no learner identity
@@ -221,6 +285,7 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
         if not self.index_page_path:
             context["message"] = "Click 'Edit' to modify this module and upload a new SCORM package."
         context["can_view_student_reports"] = True
+        context["package_warnings"] = self.get_package_warning_messages()
         return self.student_view(context=context)
 
     @staticmethod
@@ -240,6 +305,76 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
             str(context.get(param, "")).lower() in ("true", "1")
             for param in ("mobile", "fullscreen")
         )
+
+    def get_package_warning_messages(self):
+        """
+        Displayable warnings about the uploaded package.
+
+        Legacy packages (uploaded before this validation existed) have no
+        stored result and are scanned here instead. That scan reads from
+        storage, so the result is cached rather than written back to
+        ``package_warnings``: a field written outside a handler isn't
+        persisted by Studio.
+        """
+        if not self.package_meta or not self.index_page_path:
+            return []
+
+        warning_codes = self.package_warnings
+        if warning_codes is None:
+            cache_key = f"scorm_xblock:package_warnings:{self.scope_ids.usage_id}"
+            warning_codes = cache.get(cache_key)
+            if warning_codes is None:
+                # A rerun clones this block before its storage, so the extract
+                # folder may still be missing at this point. Without this, a
+                # reran legacy package would get permanently cached as
+                # warning-free just because there was nothing to scan yet.
+                self._rehydrate_extract_folder_if_missing()
+                try:
+                    warning_codes = self.scan_extracted_package()
+                except Exception:  # pylint: disable=broad-except
+                    logger.exception(
+                        "Failed to validate SCORM package of %s",
+                        self.scope_ids.usage_id,
+                    )
+                    return []
+                cache.set(cache_key, warning_codes, timeout=None)
+
+        return [
+            PACKAGE_WARNING_MESSAGES[code]
+            for code in warning_codes
+            if code in PACKAGE_WARNING_MESSAGES
+        ]
+
+    def log_package_warnings(self, warning_codes):
+        """Surface scan results to operators, not just Studio authors."""
+        if warning_codes:
+            logger.warning(
+                "SCORM package of %s raised the following warnings: %s",
+                self.scope_ids.usage_id,
+                ", ".join(warning_codes),
+            )
+
+    def scan_extracted_package(self):
+        """Scan an already-extracted package, for packages predating this check."""
+        scan = PackageScan()
+        stack = [self.extract_folder_path]
+        while stack and not scan.is_done:
+            current = stack.pop()
+            try:
+                directories, files = self.storage.listdir(current)
+            except FileNotFoundError:
+                continue
+            for directory in directories:
+                stack.append(os.path.join(current, directory))
+            for file_name in files:
+                if not scan.wants(file_name):
+                    continue
+                with self.storage.open(
+                    os.path.join(current, file_name), "rb"
+                ) as file_handle:
+                    scan.feed(file_handle.read(MAX_SCANNED_SIZE))
+        self.log_package_warnings(scan.warnings)
+        return scan.warnings
 
     def student_view(self, context=None):
         self._get_package_file_and_extract()
@@ -275,6 +410,7 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
                 "success_status": self.success_status,
                 "lesson_score": self.lesson_score,
                 "is_anonymous": self.is_anonymous_user,
+                "tracking_enabled": self.is_tracking_enabled,
             },
         )
         return frag
@@ -304,13 +440,39 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
         -------
         Response object containing the content of the requested file with the appropriate content type.
         """
-        file_path = self.find_asset_path(suffix)
+        # Reject absolute paths, "../" traversal and null bytes (upstream 19.0.5),
+        # then resolve the exact relative path with the WHO lookup, which also
+        # handles the legacy extraction folder.
+        try:
+            clean_suffix = self.clean_asset_path(suffix)
+        except ScormError:
+            logger.error("Invalid asset path: %r", suffix)
+            return Response("Invalid asset path", status=400, content_type="text/plain")
+        file_path = self.find_asset_path(clean_suffix)
         file_type, _ = mimetypes.guess_type(file_path)
         file_type = file_type or "application/octet-stream"
         with self.storage.open(file_path) as fh:
             file_content = fh.read()
 
-        return Response(file_content, content_type=file_type)
+        # HTTP 206 Partial Content (Byte-Range requests) for audio seeking.
+        # request is always a webob.Request here, so let webob parse the
+        # Range header: it already handles suffix/malformed/out-of-range
+        # cases and returns None instead of raising.
+        total_size = len(file_content)
+        content_range = request.range.content_range(total_size) if request.range else None
+        if content_range:
+            res = Response(
+                file_content[content_range.start:content_range.stop],
+                status=206,
+                content_type=file_type,
+            )
+            res.headers["Content-Range"] = str(content_range)
+            res.headers["Content-Length"] = str(content_range.stop - content_range.start)
+        else:
+            res = Response(file_content, content_type=file_type)
+        res.headers["Accept-Ranges"] = "bytes"
+        res.headers["Access-Control-Allow-Origin"] = "*"
+        return res
 
     def studio_view(self, context=None):
         # Note that we cannot use xblockutils's StudioEditableXBlockMixin because we
@@ -504,6 +666,10 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
                     "Could not find 'imsmanifest.xml' file in the scorm package"
                 )
 
+            # Scan while extracting: every file is read anyway, so this adds
+            # no extra storage access.
+            scan = PackageScan()
+
             for zipinfo in zipinfos:
                 # Extract only files that are below the root
                 if zipinfo.filename.startswith(root_path):
@@ -511,17 +677,20 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
                     # the is_dir() method to verify whether a ZipInfo object points to a
                     # directory.
                     # https://docs.python.org/3.6/library/zipfile.html#zipfile.ZipInfo.is_dir
-                    # TODO: remove backported 'is_dir' method once upgraded to 
-                    # python 3.12.3 or greater. 
+                    # TODO: remove backported 'is_dir' method once upgraded to
+                    # python 3.12.3 or greater.
                     if not is_dir(zipinfo):
                         dest_path = os.path.join(
                             self.extract_folder_path,
                             os.path.relpath(zipinfo.filename, root_path),
                         )
-                        self.storage.save(
-                            dest_path,
-                            ContentFile(scorm_zipfile.read(zipinfo.filename)),
-                        )
+                        content = scorm_zipfile.read(zipinfo.filename)
+                        if scan.wants(zipinfo.filename):
+                            scan.feed(content)
+                        self.storage.save(dest_path, ContentFile(content))
+
+            self.package_warnings = scan.warnings
+            self.log_package_warnings(self.package_warnings)
 
     def add_xml_to_node(self, node):
         """
@@ -761,6 +930,32 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
         Removes query string from a path
         """
         return path.split('?')[0] if path else path
+
+    def clean_asset_path(self, path):
+        """
+        Clean and validate an asset path requested through the proxy.
+        Asset paths must be relative paths that stay within the extracted
+        package folder. Absolute paths, drive-letter paths, parent-directory
+        traversal, and null bytes are rejected.
+        """
+        cleaned = urllib.parse.unquote(self.clean_path(path))
+        if not cleaned:
+            raise ScormError(f"Invalid asset path (empty): {path!r}")
+        if "\x00" in cleaned:
+            raise ScormError(f"Invalid asset path (null byte): {path!r}")
+        if cleaned.endswith(("/", OS_PATH_ALT_SEP)):
+            raise ScormError(f"Invalid asset path (directory, not a file): {path!r}")
+
+        normalized_separators_path = cleaned.replace(OS_PATH_ALT_SEP, os.path.sep)
+        path_parts = normalized_separators_path.split(os.path.sep)
+        cleaned = os.path.normpath(normalized_separators_path)
+
+        if os.path.isabs(cleaned) or re.match(r"^[A-Za-z]:", cleaned):
+            raise ScormError(f"Invalid asset path (must be relative): {path!r}")
+        if cleaned == os.curdir or os.pardir in path_parts:
+            raise ScormError(f"Invalid asset path (path traversal): {path!r}")
+
+        return cleaned
     
     def path_exists(self, path):
         """
@@ -807,6 +1002,40 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
         return "normal"
 
     @XBlock.json_handler
+    def scorm_initialize(self, _data, _suffix):
+        """
+        Called when the package calls the "LMSInitialize"/"Initialize" API method.
+
+        This is the beginning of a SCORM session; it is tracked both to measure
+        the time spent in the package and to know that the learner actually
+        launched it.
+        """
+        if not self.is_tracking_enabled:
+            return {"result": "success"}
+        self.session_started_at = time.time()
+        self.track_scorm_session_start()
+        return {"result": "success"}
+
+    @XBlock.json_handler
+    def scorm_terminate(self, _data, _suffix):
+        """
+        Called when the package calls the "LMSFinish"/"Terminate" API method.
+
+        This is the end of a SCORM session. Note that packages are not required
+        to call this method, and that browsers may drop the request when the
+        learner closes the page, so the absence of this event does not mean that
+        the session is still running.
+        """
+        if not self.is_tracking_enabled:
+            return {"result": "success"}
+        duration = None
+        if self.session_started_at:
+            duration = max(time.time() - self.session_started_at, 0)
+            self.session_started_at = 0
+        self.track_scorm_session_end(duration=duration)
+        return {"result": "success"}
+
+    @XBlock.json_handler
     def scorm_get_value(self, data, _suffix):
         """
         Here we get only the get_value events that were not filtered by the LMSGetValue js function.
@@ -830,7 +1059,14 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
 
     @XBlock.json_handler
     def scorm_set_values(self, data_list, _suffix):
-        return [self.set_value(data) for data in data_list]
+        # Packages usually write several elements at once ("cmi.score.raw" and
+        # "cmi.score.scaled", for instance): tracking events are collected for
+        # the whole batch, such that a single state change is tracked only once.
+        self.open_tracking_batch()
+        try:
+            return [self.set_value(data) for data in data_list]
+        finally:
+            self.close_tracking_batch()
 
     @XBlock.json_handler
     def scorm_set_value(self, data, _suffix):
@@ -890,6 +1126,14 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
             self.emit_completion(1)
         if self.has_score and lesson_score and lesson_score > 0:
             self.publish_grade()
+
+        self.track_set_value(
+            name,
+            value,
+            completion_status=completion_status,
+            success_status=success_status,
+            lesson_score=lesson_score,
+        )
 
         return context
 
@@ -1097,7 +1341,12 @@ class ScormXBlock(XBlock, CompletableXBlockMixin):
         """
         Same as `find_file_path`, but don't raise error on file not found.
         """
-        subfolders, files = self.storage.listdir(root)
+        if not self.storage.exists(root):
+            return None
+        try:
+            subfolders, files = self.storage.listdir(root)
+        except (FileNotFoundError, OSError):
+            return None
         for f in files:
             if f == filename:
                 return os.path.join(root, filename)
@@ -1312,6 +1561,51 @@ def is_dir(zipinfo):
         # with the extraction code which already handles this:
         return True
     return False 
+
+
+class PackageScan:
+    """
+    Byte-level scan of a SCORM package for any mention of the elements used to
+    report completion. A package that never mentions them cannot report it.
+
+    Bounded: skips files that can't hold SCORM API calls, stops at the first
+    match, and gives up after ``MAX_SCANNED_SIZE`` bytes. Only a scan that read
+    something and didn't run out of budget can conclude a package reports
+    nothing; see ``is_conclusive``.
+    """
+
+    def __init__(self):
+        self.found = False
+        self.scanned_files = 0
+        self.scanned_size = 0
+
+    @property
+    def is_done(self):
+        return self.found or self.scanned_size >= MAX_SCANNED_SIZE
+
+    @property
+    def is_conclusive(self):
+        """
+        False for a scan that read nothing (empty/missing package) or ran out
+        of budget: neither tells us anything about the package.
+        """
+        return bool(self.scanned_files) and self.scanned_size < MAX_SCANNED_SIZE
+
+    def wants(self, filename):
+        return not self.is_done and filename.lower().endswith(SCANNED_FILE_EXTENSIONS)
+
+    def feed(self, content):
+        self.scanned_files += 1
+        self.scanned_size += len(content)
+        self.found = self.found or any(
+            element in content for element in COMPLETION_SIGNAL_ELEMENTS
+        )
+
+    @property
+    def warnings(self):
+        if self.found or not self.is_conclusive:
+            return []
+        return [WARNING_NO_COMPLETION_STATUS]
 
 
 class ScormError(Exception):

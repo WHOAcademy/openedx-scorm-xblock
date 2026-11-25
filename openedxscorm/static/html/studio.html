@@ -17,6 +17,13 @@
                 <input class="input setting-input" name="scorm_file" id="scorm_file" value="{{ scorm_xblock.scorm_file }}" type="text" />
             </div>
             <span class="tip setting-help">{% trans field_scorm_file.help %}</span>
+            {% if scorm_xblock.package_meta.name %}
+            <span class="tip setting-help setting-input-file"><span>{% trans "Currently:" %}</span> {{ scorm_xblock.package_meta.name }}</span>
+            {% endif %}
+            <div class="scorm-upload-status" aria-live="polite" style="display: none;">
+                <progress class="scorm-upload-progress" max="100" value="0"></progress>
+                <span class="scorm-upload-message"></span>
+            </div>
         </li>
 
         <li class="field comp-setting-entry is-set">
