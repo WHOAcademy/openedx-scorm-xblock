@@ -111,11 +111,14 @@ function ScormStudioXBlock(runtime, element) {
         form_data.append('popup_on_launch', popup_on_launch);
         runtime.notify('save', {
             state: 'start',
-            message: file_data ? trans('Uploading') : trans('Saving')
+            message: trans('Saving')
         });
 
-        if (file_data) {
-            showStatus(trans('Uploading package...'), 0);
+        // WHO flow: no file is uploaded from this form. The server fetches the
+        // package named in "scorm_file" from Files & Uploads and extracts it,
+        // which reports no progress and can take a while for large packages.
+        if (scorm_file) {
+            showStatus(trans('Fetching and extracting the package on the server, please wait...'), null);
         }
 
         $saveButton.addClass("disabled");
@@ -130,24 +133,6 @@ function ScormStudioXBlock(runtime, element) {
             // Opt out of Studio's global ajaxError handler, which reports every failed
             // request as "Studio's having trouble saving your work".
             notifyOnError: false,
-            xhr: function () {
-                var xhr = $.ajaxSettings.xhr();
-                if (file_data && xhr.upload) {
-                    xhr.upload.addEventListener('progress', function (event) {
-                        if (!event.lengthComputable) {
-                            return;
-                        }
-                        var percent = Math.round((event.loaded / event.total) * 100);
-                        if (percent < 100) {
-                            showStatus(trans('Uploading package...') + ' ' + percent + '%', percent);
-                        } else {
-                            // Extraction starts now and reports no progress.
-                            showStatus(trans('Extracting package on the server, please wait...'), null);
-                        }
-                    });
-                }
-                return xhr;
-            },
             complete: function () {
                 $saveButton.removeClass("disabled");
             },

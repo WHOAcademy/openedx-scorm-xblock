@@ -246,6 +246,17 @@ class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
             )
         return self._is_anonymous_user
 
+    @property
+    def is_tracking_enabled(self):
+        """
+        Anonymous visitors have no learner identity, and the LMS rejects their
+        POSTs to the session handlers, so no tracking events are emitted for
+        them. ``set_value`` already returns early for anonymous users; this
+        also stops ``scorm_initialize``/``scorm_terminate`` and tells the JS not
+        to call them.
+        """
+        return not self.is_anonymous_user and super().is_tracking_enabled
+
     def initialize_student_info(self):
         if self.is_anonymous_user:
             # anonymous: no learner identity
@@ -395,11 +406,11 @@ class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
                 "popup_height": self.height or 800,
                 "scorm_data": self.scorm_data,
                 "block_height": self.height or 450,
-                "tracking_enabled": self.is_tracking_enabled,
                 "lesson_status": self.lesson_status,
                 "success_status": self.success_status,
                 "lesson_score": self.lesson_score,
                 "is_anonymous": self.is_anonymous_user,
+                "tracking_enabled": self.is_tracking_enabled,
             },
         )
         return frag

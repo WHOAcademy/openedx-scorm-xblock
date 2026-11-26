@@ -346,6 +346,28 @@ function ScormXBlock(runtime, element, settings) {
         });
     };
 
+    // Added to fix MCM Score issue (ported from the scorm_v2 package).
+    // Some packages report their score through window.lmsAPI instead of the
+    // standard SCORM API, so we expose a minimal scoring bridge over SetValue/GetValue.
+    // http://rustici-docs.s3.amazonaws.com/driver/Function-List.html#scoring
+    var SetScore = function (intScore, intMaxScore, intMinScore) {
+        if (settings.scorm_version == "SCORM_12") {
+            SetValue("cmi.core.score.raw", intScore);
+        } else {
+            SetValue("cmi.score.raw", intScore);
+        }
+    };
+    var GetScore = function () {
+        if (settings.scorm_version == "SCORM_12") {
+            return GetValue("cmi.core.score.raw");
+        } else {
+            return GetValue("cmi.score.raw");
+        }
+    };
+    var CommitData = function () {
+        return true;
+    };
+
     // Session lifecycle. These calls let the LMS know that the learner started
     // and finished a SCORM session; they are only used for tracking purposes,
     // so their failure never interrupts the package.
@@ -392,28 +414,6 @@ function ScormXBlock(runtime, element, settings) {
     window.addEventListener('pagehide', function () {
         sendTerminate(true);
     });
-
-    // Added to fix MCM Score issue (ported from the scorm_v2 package).
-    // Some packages report their score through window.lmsAPI instead of the
-    // standard SCORM API, so we expose a minimal scoring bridge over SetValue/GetValue.
-    // http://rustici-docs.s3.amazonaws.com/driver/Function-List.html#scoring
-    var SetScore = function (intScore, intMaxScore, intMinScore) {
-        if (settings.scorm_version == "SCORM_12") {
-            SetValue("cmi.core.score.raw", intScore);
-        } else {
-            SetValue("cmi.score.raw", intScore);
-        }
-    };
-    var GetScore = function () {
-        if (settings.scorm_version == "SCORM_12") {
-            return GetValue("cmi.core.score.raw");
-        } else {
-            return GetValue("cmi.score.raw");
-        }
-    };
-    var CommitData = function () {
-        return true;
-    };
 
     $(function ($) {
         var trackSession = settings.tracking_enabled;

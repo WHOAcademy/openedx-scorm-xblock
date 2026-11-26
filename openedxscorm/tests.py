@@ -79,40 +79,53 @@ class ScormXBlockTests(unittest.TestCase):
         self.assertEqual(block.width, 800)
         self.assertEqual(block.height, 450)
 
-    @mock.patch.object(
-        ScormXBlock, "extract_folder_path", new_callable=mock.PropertyMock
-    )
-    def test_assets_proxy_serves_exact_requested_path(self, extract_folder_path):
+    def test_assets_proxy_serves_the_resolved_asset_path(self):
+        # WHO lookup: the cleaned relative path (query string stripped) is
+        # resolved by find_asset_path, and that exact file is served.
         block = self.make_one()
         storage = self.make_storage_with_file(b"exact asset")
-        storage.exists.return_value = True
         block._storage = storage
-        block.find_file_path = mock.Mock(return_value="scorm/block/sha1/other/app.js")
-        extract_folder_path.return_value = "scorm/block/sha1"
+        block.find_asset_path = mock.Mock(return_value="scorm/block/sha1/assets/app.js")
 
-        response = block.assets_proxy(mock.Mock(range=None), "assets/app.js")
+        response = block.assets_proxy(mock.Mock(range=None), "assets/app.js?v=1")
 
-        storage.exists.assert_called_once_with("scorm/block/sha1/assets/app.js")
-        block.find_file_path.assert_not_called()
+        block.find_asset_path.assert_called_once_with("assets/app.js")
         storage.open.assert_called_once_with("scorm/block/sha1/assets/app.js")
         self.assertEqual(response.body, b"exact asset")
+        self.assertEqual(response.content_type, "text/javascript")
 
-    @mock.patch.object(
-        ScormXBlock, "extract_folder_path", new_callable=mock.PropertyMock
-    )
-    def test_assets_proxy_fallback_uses_cleaned_basename(self, extract_folder_path):
+    def test_assets_proxy_unknown_type_is_served_as_octet_stream(self):
         block = self.make_one()
-        storage = self.make_storage_with_file()
-        storage.exists.return_value = False
-        block._storage = storage
-        block.find_file_path = mock.Mock(return_value="scorm/block/sha1/fallback/app.js")
-        extract_folder_path.return_value = "scorm/block/sha1"
+        block._storage = self.make_storage_with_file(b"data")
+        block.find_asset_path = mock.Mock(return_value="scorm/block/sha1/data.unknownext")
 
-        block.assets_proxy(mock.Mock(range=None), "assets/app.js?v=1")
+        response = block.assets_proxy(mock.Mock(range=None), "data.unknownext")
 
-        storage.exists.assert_called_once_with("scorm/block/sha1/assets/app.js")
-        block.find_file_path.assert_called_once_with("app.js")
-        storage.open.assert_called_once_with("scorm/block/sha1/fallback/app.js")
+        self.assertEqual(response.content_type, "application/octet-stream")
+
+    @data(
+        # (exists in the legacy base folder, expected folder)
+        (True, "scorm/hash"),
+        (False, "scorm/hash/sha1"),
+    )
+    def test_find_asset_path_resolves_the_exact_relative_path(self, value):
+        # Same-named files in different folders (H5P-in-SCORM) must resolve to
+        # the requested one, never to the first match found by name.
+        exists_in_base, expected_folder = value
+        block = self.make_one()
+        block._storage = mock.Mock()
+        block._storage.exists.return_value = exists_in_base
+        with mock.patch.object(
+            ScormXBlock, "extract_folder_base_path", new_callable=mock.PropertyMock,
+            return_value="scorm/hash",
+        ), mock.patch.object(
+            ScormXBlock, "extract_folder_path", new_callable=mock.PropertyMock,
+            return_value="scorm/hash/sha1",
+        ):
+            path = block.find_asset_path("H5P.Text-1.1/library.json?v=1")
+
+        self.assertEqual(path, expected_folder + "/H5P.Text-1.1/library.json")
+        block._storage.exists.assert_called_once_with("scorm/hash/H5P.Text-1.1/library.json")
 
     def _assets_proxy_range_response(self, range_header):
         """
@@ -120,16 +133,11 @@ class ScormXBlockTests(unittest.TestCase):
         assets_proxy with the given Range header value (None for no header).
         """
         block = self.make_one()
-        storage = self.make_storage_with_file(b"abcdefghijklmnopqrstuvwxyz")
-        storage.exists.return_value = True
-        block._storage = storage
+        block._storage = self.make_storage_with_file(b"abcdefghijklmnopqrstuvwxyz")
+        block.find_asset_path = mock.Mock(return_value="scorm/block/sha1/app.js")
         headers = {"Range": range_header} if range_header else {}
         request = Request.blank("/assets_proxy/app.js", headers=headers)
-        with mock.patch.object(
-            ScormXBlock, "extract_folder_path", new_callable=mock.PropertyMock
-        ) as extract_folder_path:
-            extract_folder_path.return_value = "scorm/block/sha1"
-            return block.assets_proxy(request, "app.js")
+        return block.assets_proxy(request, "app.js")
 
     def test_assets_proxy_range_normal(self):
         response = self._assets_proxy_range_response("bytes=0-3")
@@ -874,6 +882,40 @@ class ScormXBlockTrackingTests(unittest.TestCase):
 
         self.assertEqual(self.published_events(block), [])
         self.assertEqual(block.session_started_at, 0)
+
+    def make_anonymous(self, **kw):
+        """
+        Create a block rendered for a visitor without an Open edX account.
+        """
+        block = self.make_one(**kw)
+        user = block.runtime.service.return_value.get_current_user.return_value
+        user.opt_attrs.get.return_value = False
+        return block
+
+    def test_anonymous_users_are_not_tracked(self):
+        block = self.make_anonymous(has_score=True)
+
+        self.assertTrue(block.is_anonymous_user)
+        self.assertFalse(block.is_tracking_enabled)
+        block.scorm_initialize(mock.Mock(method="POST", body=json.dumps({}).encode()))
+        block.set_value({"name": "cmi.core.score.raw", "value": "80"})
+        block.set_value({"name": "cmi.core.lesson_status", "value": "passed"})
+        block.scorm_terminate(mock.Mock(method="POST", body=json.dumps({}).encode()))
+
+        self.assertEqual(self.published_events(block), [])
+        self.assertEqual(block.session_started_at, 0)
+
+    @mock.patch(
+        "openedxscorm.scormxblock.ScormXBlock.index_page_url",
+        new_callable=mock.PropertyMock,
+        return_value="https://example.com/index.html",
+    )
+    def test_anonymous_users_do_not_start_sessions_from_js(self, _index_page_url):
+        anonymous = self.make_anonymous()
+        learner = self.make_one()
+
+        self.assertIs(anonymous.student_view().json_init_args["tracking_enabled"], False)
+        self.assertIs(learner.student_view().json_init_args["tracking_enabled"], True)
 
 
 class SettingsImportTests(unittest.TestCase):
