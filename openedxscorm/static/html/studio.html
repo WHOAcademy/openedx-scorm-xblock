@@ -14,7 +14,7 @@
         <li class="field comp-setting-entry is-set">
             <div class="wrapper-comp-setting">
                 <label class="label setting-label" for="scorm_file">{% trans field_scorm_file.display_name %}</label>
-                <input class="input setting-input" name="scorm_file" id="scorm_file" value="{{ scorm_xblock.scorm_file }}" type="text" />
+                <input class="input setting-input" name="scorm_file" id="scorm_file" value="{{ scorm_xblock.scorm_file }}" type="text" {% if scorm_xblock.package_meta.name %}readonly{% endif %} />
             </div>
             <span class="tip setting-help">{% trans field_scorm_file.help %}</span>
             {% if scorm_xblock.package_meta.name %}
@@ -24,6 +24,14 @@
                 <progress class="scorm-upload-progress" max="100" value="0"></progress>
                 <span class="scorm-upload-message"></span>
             </div>
+        </li>
+
+        <li class="field comp-setting-entry is-set scorm-update-package">
+            <div class="wrapper-comp-setting">
+                <label class="label setting-label" for="update_package">{% trans "Update SCORM package" %}</label>
+                <input type="checkbox" name="update_package" id="update_package" {% if not scorm_xblock.package_meta.name %}checked disabled{% endif %} />
+            </div>
+            <span class="tip setting-help">{% trans "Turn on to change the package name, or to load a new version of the package uploaded under the same name. The package is then fetched from Files & Uploads and extracted again on save. Leave it off to save the other settings without re-extracting the package." %}</span>
         </li>
 
         <li class="field comp-setting-entry is-set">

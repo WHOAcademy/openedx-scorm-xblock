@@ -85,10 +85,24 @@ function ScormStudioXBlock(runtime, element) {
         };
     }
 
+    var $scormFile = $(element).find('input[name=scorm_file]');
+    var $updatePackage = $(element).find('input[name=update_package]');
+    var originalScormFile = $scormFile.val();
+    $updatePackage.bind('change', function () {
+        var enabled = $updatePackage.is(':checked');
+        $scormFile.prop('readonly', !enabled);
+        if (enabled) {
+            $scormFile.trigger('focus');
+        } else {
+            $scormFile.val(originalScormFile);
+        }
+    });
+
     $(element).find('.save-button').bind('click', function () {
         var $saveButton = $(this);
         var form_data = new FormData();
-        var scorm_file = $(element).find('input[name=scorm_file]').val();
+        var scorm_file = $scormFile.val();
+        var update_package = $updatePackage.is(':checked') || scorm_file !== originalScormFile;
         var display_name = $(element).find('input[name=display_name]').val();
         var has_score = $(element).find('select[name=has_score]').val();
         var enable_navigation_menu = $(element).find('select[name=enable_navigation_menu]').val();
@@ -100,6 +114,7 @@ function ScormStudioXBlock(runtime, element) {
         var popup_on_launch = $(element).find('select[name=popup_on_launch]').val();
 
         form_data.append('scorm_file', scorm_file);
+        form_data.append('update_package', update_package ? '1' : '0');
         form_data.append('display_name', display_name);
         form_data.append('has_score', has_score);
         form_data.append('enable_navigation_menu', enable_navigation_menu);
@@ -117,7 +132,7 @@ function ScormStudioXBlock(runtime, element) {
         // WHO flow: no file is uploaded from this form. The server fetches the
         // package named in "scorm_file" from Files & Uploads and extracts it,
         // which reports no progress and can take a while for large packages.
-        if (scorm_file) {
+        if (scorm_file && update_package) {
             showStatus(trans('Fetching and extracting the package on the server, please wait...'), null);
         }
 

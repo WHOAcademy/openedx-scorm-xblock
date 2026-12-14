@@ -172,3 +172,14 @@ body:has(.scorm-xblock.fullscreen-view) .unit-title {
 .reload-report {
     margin: 0 1rem;
 }
+
+.scorm-update-package input[type=checkbox] {
+    width: auto;
+    height: 18px;
+    margin: 0;
+    vertical-align: middle;
+}
+.wrapper-comp-settings .list-input .setting-input#scorm_file[readonly] {
+    background-color: #f2f2f2;
+    cursor: not-allowed;
+}
