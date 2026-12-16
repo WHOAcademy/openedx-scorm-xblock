@@ -520,11 +520,21 @@ class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
         self.weight = parse_float(request.params["weight"], 1)
         self.popup_on_launch = request.params["popup_on_launch"] == "1"
         self.icon_class = "problem" if self.has_score else "video"
+        previous_scorm_file = self.scorm_file
         self.scorm_file = request.params.get("scorm_file")
+        update_package = request.params.get("update_package") == "1"
 
         response = {"result": "success", "errors": []}
         if not self.scorm_file:
             # File not uploaded
+            return self.json_response(response)
+
+        if not self._should_extract_package(update_package):
+            logger.info(
+                'Skipping extraction of unchanged SCORM package "%s" for %s',
+                self.scorm_file,
+                self.scope_ids.usage_id,
+            )
             return self.json_response(response)
 
         # The scorm_v2 flow references a package uploaded to "Files & Uploads"
@@ -533,6 +543,7 @@ class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
         try:
             package_file = self._get_package_file()
         except Exception:  # pylint: disable=broad-except
+            self.scorm_file = self.package_meta.get("name", previous_scorm_file)
             response["errors"].append(
                 "SCORM package not found. Make sure the name is correct and the file type is '.zip' "
             )
@@ -551,6 +562,25 @@ class ScormXBlock(ScormTrackingMixin, XBlock, CompletableXBlockMixin):
             response["errors"].append(e.args[0])
 
         return self.json_response(response)
+
+    def _should_extract_package(self, update_package):
+        """
+        Whether saving the Studio editor must fetch and extract the package.
+
+        Extraction is expensive for large packages, so it only runs when the
+        author asked for it ("Update SCORM package" toggle, e.g. after
+        replacing the zip in Files & Uploads under the same name), when the
+        package name differs from the one already extracted, or when there is
+        no extracted package to keep (new block, or an earlier extraction
+        that failed).
+        """
+        if update_package:
+            return True
+        if self.scorm_file != self.package_meta.get("name"):
+            return True
+        if "sha1" not in self.package_meta:
+            return True
+        return not self.path_exists(self.extract_folder_path)
 
     def _search_scorm_package(self):
         """
